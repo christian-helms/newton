@@ -676,12 +676,19 @@ class SolverImplicitMPM(SolverBase):
         # grid
         voxel_size: float = 0.1
         """Size of the grid voxels."""
-        grid_type: Literal["sparse", "dense", "fixed"] = "sparse"
-        """Type of grid to use."""
+        grid_type: Literal["sparse", "dense", "fixed", "_sparse_rebuildable"] = "sparse"
+        """Type of grid to use.
+
+        ``"_sparse_rebuildable"`` is a sparse grid whose NanoVDB topology is rebuilt in place
+        each step from a fixed active-voxel capacity (``max_active_cell_count``), which keeps
+        the step CUDA-graph capturable while solving only occupied cells. It requires
+        ``max_active_cell_count > 0`` and a grid-based ``collider_basis`` (``"Q1"``/``"S2"``)."""
         grid_padding: int = 0
-        """Number of empty cells to add around particles when allocating the grid."""
+        """Number of empty cells to add around particles when allocating the grid.
+        Must be 0 for ``grid_type="_sparse_rebuildable"`` (capacity is fixed)."""
         max_active_cell_count: int = -1
-        """Maximum number of active cells to use for active subsets of dense grids. -1 means unlimited."""
+        """Maximum number of active cells to use for active subsets of dense grids. -1 means unlimited.
+        For ``grid_type="_sparse_rebuildable"`` this is the active-voxel capacity and must be > 0."""
         transfer_scheme: Literal["apic", "pic"] = "apic"
         """Transfer scheme to use for particle-grid transfers."""
         integration_scheme: Literal["pic", "gimp"] = "pic"
@@ -947,6 +954,24 @@ class SolverImplicitMPM(SolverBase):
 
         self.collider_normal_from_sdf_gradient = config.collider_normal_from_sdf_gradient
         self.collider_basis = config.collider_basis
+
+        # Rebuildable sparse grid: validate the capacity/collider gate and allocate the
+        # persistent rebuild-status buffer used by the in-place topology refresh.
+        self._grid_status = None
+        if self.grid_type == "_sparse_rebuildable":
+            if self.max_active_cell_count <= 0:
+                raise ValueError(
+                    "grid_type='_sparse_rebuildable' requires max_active_cell_count > 0 "
+                    "(the active-voxel capacity of the rebuildable grid)."
+                )
+            if str(self.collider_basis).startswith("pic"):
+                raise ValueError(
+                    "grid_type='_sparse_rebuildable' requires a grid-based collider_basis "
+                    f"(e.g. 'Q1' or 'S2'); got '{self.collider_basis}'. Particle ('pic*') collider "
+                    "bases build a per-particle point space that is incompatible with the "
+                    "fixed-capacity, graph-captured rebuildable path."
+                )
+            self._grid_status = wp.zeros(1, dtype=wp.uint32, device=self.model.device)
 
         # Map deprecated aliases to canonical values
         if config.collider_velocity_mode == "finite_difference":
@@ -1250,6 +1275,16 @@ class SolverImplicitMPM(SolverBase):
             if self.grid_type == "sparse":
                 volume = allocate_by_voxels(positions, voxel_size, padding_voxels=padding_voxels)
                 grid = fem.Nanogrid(volume, temporary_store=temporary_store)
+            elif self.grid_type == "_sparse_rebuildable":
+                volume = allocate_by_voxels(
+                    positions,
+                    voxel_size,
+                    padding_voxels=padding_voxels,
+                    rebuildable=True,
+                    max_active_voxels=self.max_active_cell_count,
+                    status=self._grid_status,
+                )
+                grid = fem.Nanogrid(volume, temporary_store=temporary_store, rebuildable=True)
             else:
                 # Compute bounds and transfer to host
                 device = positions.device
@@ -1365,8 +1400,12 @@ class SolverImplicitMPM(SolverBase):
 
         # Rebuild grid
 
-        if self._scratchpad is not None and self.grid_type == "fixed":
+        if self._scratchpad is not None and self.grid_type in ("fixed", "_sparse_rebuildable"):
             grid = self._scratchpad.grid
+            if self.grid_type == "_sparse_rebuildable":
+                # Refresh the sparse topology in place from the current particle positions.
+                # This runs entirely on-device and is safe to record inside a CUDA graph.
+                grid.rebuild(positions, status=self._grid_status)
         else:
             grid = self._allocate_grid(
                 positions,
@@ -1379,9 +1418,16 @@ class SolverImplicitMPM(SolverBase):
         # Build active partition
         with self._timer("Build active partition"):
             if self.grid_type == "sparse":
+                # A freshly allocated sparse Nanogrid has exactly the active cells, so it is its
+                # own partition.
                 max_cell_count = -1
                 geo_partition = grid
             else:
+                # dense / fixed / _sparse_rebuildable: restrict assembly to the cells that actually
+                # contain particles, bounded by max_active_cell_count so the system stays statically
+                # sized and graph-capturable. For the rebuildable grid this is essential: its
+                # cell_count() is the full capacity, and the unused capacity slots hold stale voxel
+                # coordinates that must not enter the solve.
                 max_cell_count = self.max_active_cell_count
                 geo_partition = self._create_geometry_partition(
                     grid, positions, self.model.particle_flags, max_cell_count

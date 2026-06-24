@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import math
 from typing import Any
 
 import warp as wp
@@ -842,9 +843,72 @@ def positive_modn(x: int, n: int):
     return (x % n + n) % n
 
 
-def allocate_by_voxels(particle_q, voxel_size, padding_voxels: int = 0):
+def _estimate_rebuildable_capacity(voxel_points, voxel_size, max_active_voxels: int) -> dict:
+    """Size the NanoVDB tree capacities (active voxels + leaf/lower/upper nodes) for a
+    rebuildable volume holding up to ``max_active_voxels`` active voxels.
+
+    A rebuildable volume must pre-allocate every level of the NanoVDB hierarchy, not just the
+    active-voxel buffer; leaving the node capacities unset over-allocates and OOMs. We measure
+    the current grid's locality (one throwaway allocation) and scale each level up to the target
+    capacity, mirroring ``example_apic_fluid._estimate_grid_capacity_from_initial_grid``.
+    """
+    initial = wp.Volume.allocate_by_voxels(
+        voxel_points=voxel_points, voxel_size=voxel_size, device=voxel_points.device
+    )
+    stats = initial.get_active_stats()
+    cur_voxels = max(1, int(stats.voxel_count))
+    active_cap = int(max_active_voxels)
+    if active_cap < cur_voxels:
+        raise ValueError(
+            f"max_active_cell_count ({active_cap}) is smaller than the initial active voxel "
+            f"count ({cur_voxels}); increase the rebuildable grid capacity."
+        )
+    ratio = active_cap / cur_voxels
+
+    def _scale(count, limit):
+        return max(1, min(limit, math.ceil(max(int(count), 1) * ratio)))
+
+    leaf_cap = _scale(stats.leaf_node_count, active_cap)
+    lower_cap = _scale(stats.lower_node_count, leaf_cap)
+    upper_cap = _scale(stats.upper_node_count, lower_cap)
+    return {
+        "max_active_voxels": active_cap,
+        "max_leaf_nodes": leaf_cap,
+        "max_lower_nodes": lower_cap,
+        "max_upper_nodes": upper_cap,
+    }
+
+
+def allocate_by_voxels(
+    particle_q,
+    voxel_size,
+    padding_voxels: int = 0,
+    *,
+    rebuildable: bool = False,
+    max_active_voxels: int | None = None,
+    status: wp.array | None = None,
+):
+    voxel_points = particle_q.flatten()
+
+    if rebuildable:
+        # The rebuildable volume retains a fixed active-voxel capacity so its topology can be
+        # refreshed in place (and graph-captured). Growing it by re-allocation, as the padding
+        # loop below does, would defeat that contract, so padding is unsupported here.
+        if padding_voxels:
+            raise ValueError("padding_voxels must be 0 for rebuildable volumes")
+        if max_active_voxels is None or max_active_voxels <= 0:
+            raise ValueError("rebuildable volumes require max_active_voxels > 0")
+        capacity = _estimate_rebuildable_capacity(voxel_points, voxel_size, max_active_voxels)
+        return wp.Volume.allocate_by_voxels(
+            voxel_points=voxel_points,
+            voxel_size=voxel_size,
+            rebuildable=True,
+            status=status,
+            **capacity,
+        )
+
     volume = wp.Volume.allocate_by_voxels(
-        voxel_points=particle_q.flatten(),
+        voxel_points=voxel_points,
         voxel_size=voxel_size,
     )
 

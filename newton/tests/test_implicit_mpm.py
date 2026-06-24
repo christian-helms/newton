@@ -210,6 +210,92 @@ def test_finite_difference_collider_velocity(test, device):
     )
 
 
+def _build_sand_cube_model(device, friction=0.6):
+    """Build the same sand-cube-on-plane scene used by ``test_sand_cube_on_plane``."""
+    N = 4
+    particles_per_cell = 3
+    voxel_size = 0.5
+    particle_spacing = voxel_size / particles_per_cell
+
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Y)
+    SolverImplicitMPM.register_custom_attributes(builder)
+    builder.add_particle_grid(
+        pos=wp.vec3(0.5 * particle_spacing),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=N * particles_per_cell,
+        dim_y=N * particles_per_cell,
+        dim_z=N * particles_per_cell,
+        cell_x=particle_spacing,
+        cell_y=particle_spacing,
+        cell_z=particle_spacing,
+        mass=1.0,
+        jitter=0.0,
+        custom_attributes={"mpm:friction": friction},
+    )
+    builder.add_ground_plane()
+    return builder.finalize(device=device), voxel_size
+
+
+def _run_sand_cube(model, voxel_size, grid_type, n_steps, *, max_active_cell_count=-1, collider_basis="Q1"):
+    """Run ``n_steps`` of the sand-cube scene and return (solver, last_state_0, last_state_1)."""
+    state_0 = model.state()
+    state_1 = model.state()
+
+    options = SolverImplicitMPM.Config()
+    options.voxel_size = voxel_size
+    options.grid_type = grid_type
+    options.collider_basis = collider_basis
+    options.max_active_cell_count = max_active_cell_count
+
+    solver = SolverImplicitMPM(model, options)
+    for _k in range(n_steps):
+        solver.step(state_0, state_1, control=None, contacts=None, dt=0.04)
+        state_0, state_1 = state_1, state_0
+    return solver, state_0, state_1
+
+
+def test_sparse_rebuildable_grid(test, device):
+    """The rebuildable sparse grid must (a) match the standard sparse grid physically,
+    (b) never overflow its capacity here, and (c) let a solve step be CUDA-graph captured."""
+    if not device.is_cuda:
+        test.skipTest("rebuildable sparse grid is CUDA-only")
+
+    n_steps = 25
+    capacity = 1 << 14  # generous for this small scene
+
+    # Reference: standard sparse grid (re-allocated each step, not graph-capturable).
+    model_ref, voxel_size = _build_sand_cube_model(device)
+    _ref_solver, ref_state, _ = _run_sand_cube(model_ref, voxel_size, "sparse", n_steps, collider_basis="Q1")
+    ref_pos = ref_state.particle_q.numpy()
+
+    # Rebuildable sparse grid: fixed capacity, in-place topology refresh.
+    model_reb, _ = _build_sand_cube_model(device)
+    reb_solver, reb_state_0, reb_state_1 = _run_sand_cube(
+        model_reb, voxel_size, "_sparse_rebuildable", n_steps, max_active_cell_count=capacity, collider_basis="Q1"
+    )
+    reb_pos = reb_state_0.particle_q.numpy()
+
+    # (b) No capacity overflow during the run.
+    status = int(reb_solver._grid_status.numpy()[0])
+    test.assertEqual(status, 0, f"rebuildable grid reported overflow status {status} (capacity too small)")
+
+    # (a) Parity with the standard sparse grid: same collapse, aggregate match within tolerance.
+    test.assertEqual(ref_pos.shape, reb_pos.shape)
+    np.testing.assert_allclose(np.min(reb_pos, axis=0), np.min(ref_pos, axis=0), atol=0.5 * voxel_size)
+    np.testing.assert_allclose(np.max(reb_pos, axis=0), np.max(ref_pos, axis=0), atol=0.5 * voxel_size)
+    np.testing.assert_allclose(np.mean(reb_pos, axis=0), np.mean(ref_pos, axis=0), atol=0.25 * voxel_size)
+
+    # (c) A single solve step is CUDA-graph capturable on the (warmed) rebuildable solver.
+    with wp.ScopedDevice(device):
+        wp.synchronize_device(device)
+        with wp.ScopedCapture() as capture:
+            reb_solver.step(reb_state_0, reb_state_1, control=None, contacts=None, dt=0.04)
+        wp.capture_launch(capture.graph)
+        wp.synchronize_device(device)
+    test.assertTrue(np.all(np.isfinite(reb_state_1.particle_q.numpy())), "captured step produced non-finite positions")
+
+
 devices = get_test_devices()
 
 
@@ -219,6 +305,10 @@ class TestImplicitMPM(unittest.TestCase):
 
 add_function_test(
     TestImplicitMPM, "test_sand_cube_on_plane", test_sand_cube_on_plane, devices=devices, check_output=False
+)
+
+add_function_test(
+    TestImplicitMPM, "test_sparse_rebuildable_grid", test_sparse_rebuildable_grid, devices=devices, check_output=False
 )
 
 add_function_test(
