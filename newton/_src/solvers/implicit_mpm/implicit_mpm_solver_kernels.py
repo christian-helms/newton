@@ -847,30 +847,21 @@ def _estimate_rebuildable_capacity(voxel_points, voxel_size, max_active_voxels: 
     """Size the NanoVDB tree capacities (active voxels + leaf/lower/upper nodes) for a
     rebuildable volume holding up to ``max_active_voxels`` active voxels.
 
-    A rebuildable volume must pre-allocate every level of the NanoVDB hierarchy, not just the
-    active-voxel buffer; leaving the node capacities unset over-allocates and OOMs. We measure
-    the current grid's locality (one throwaway allocation) and scale each level up to the target
-    capacity, mirroring ``example_apic_fluid._estimate_grid_capacity_from_initial_grid``.
+    A rebuildable volume must pre-allocate every level of the NanoVDB hierarchy. We derive the
+    node-tier capacities *structurally* from the target voxel capacity using NanoVDB's fixed
+    fan-out (a leaf holds 8^3 voxels, a lower node 16^3 leaves, an upper node 32^3 lowers),
+    rather than scaling them from a measurement of the current particle cloud: at
+    solver-construction time the particles can be in an unrepresentative (tightly stacked) state,
+    and scaling a tiny measured node count up to the capacity inflates the upper/lower tiers into
+    multi-GB tables that OOM (each upper node owns a 32^3 child table). ``leaf_cap = active_cap``
+    is the worst case (one active voxel per leaf), so this never under-allocates.
     """
-    initial = wp.Volume.allocate_by_voxels(
-        voxel_points=voxel_points, voxel_size=voxel_size, device=voxel_points.device
-    )
-    stats = initial.get_active_stats()
-    cur_voxels = max(1, int(stats.voxel_count))
     active_cap = int(max_active_voxels)
-    if active_cap < cur_voxels:
-        raise ValueError(
-            f"max_active_cell_count ({active_cap}) is smaller than the initial active voxel "
-            f"count ({cur_voxels}); increase the rebuildable grid capacity."
-        )
-    ratio = active_cap / cur_voxels
-
-    def _scale(count, limit):
-        return max(1, min(limit, math.ceil(max(int(count), 1) * ratio)))
-
-    leaf_cap = _scale(stats.leaf_node_count, active_cap)
-    lower_cap = _scale(stats.lower_node_count, leaf_cap)
-    upper_cap = _scale(stats.upper_node_count, lower_cap)
+    if active_cap <= 0:
+        raise ValueError("rebuildable volumes require max_active_voxels > 0")
+    leaf_cap = active_cap
+    lower_cap = max(1, math.ceil(leaf_cap / 64))
+    upper_cap = max(1, math.ceil(lower_cap / 16))
     return {
         "max_active_voxels": active_cap,
         "max_leaf_nodes": leaf_cap,
