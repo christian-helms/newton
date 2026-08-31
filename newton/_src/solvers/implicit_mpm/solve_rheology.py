@@ -141,6 +141,309 @@ class ArraySquaredNorm:
 
 
 @wp.kernel
+def _scan_residual_outliers(
+    residual: wp.array[float],
+    residual_max: wp.array2d[float],
+    threshold_sq: float,
+    node_weights: wp.array[float],
+    has_weights: int,
+    outliers: wp.array[int],
+    nonfinite: wp.array[int],
+    worst_node: wp.array[int],
+    empty_nodes: wp.array[int],
+    nonfinite_empty: wp.array[int],
+    nonfinite_weight_max: wp.array[float],
+    occupied_outliers: wp.array[int],
+    occupied_residual_max: wp.array[float],
+):
+    """Localize the residual: how many nodes miss tolerance, which is worst, and whether
+    the bad ones carry any material.
+
+    ``residual`` holds one squared value per strain node, so the tolerance comparison is
+    against ``tolerance**2``. Non-finite entries are counted as outliers too — a plain
+    ``r > threshold`` test is false for NaN and would quietly drop the worst nodes.
+
+    ``node_weights`` is the per-node particle volume when supplied. Cross-tabulating it
+    against the non-finite nodes separates harmless bookkeeping on empty cells from
+    corruption in cells that actually hold soil: ``nonfinite_empty`` equal to the total
+    non-finite count means every NaN sits in a cell with no material in it, and
+    ``nonfinite_weight_max`` is the most material any single NaN node was carrying.
+
+    The ``occupied_*`` outputs restrict the same measures to cells that hold material.
+    On a grid that is mostly empty bounding box, whole-grid counts are dominated by cells
+    with no soil in them, so those are the figures that describe the simulated material.
+    """
+    i = wp.tid()
+    r = residual[i]
+
+    w = float(0.0)
+    occupied = False
+    if has_weights != 0:
+        w = node_weights[i]
+        occupied = w > 0.0
+        if not occupied:
+            wp.atomic_add(empty_nodes, 0, 1)
+
+    if not wp.isfinite(r):
+        wp.atomic_add(nonfinite, 0, 1)
+        wp.atomic_add(outliers, 0, 1)
+        if has_weights != 0:
+            if occupied:
+                wp.atomic_max(nonfinite_weight_max, 0, w)
+                wp.atomic_add(occupied_outliers, 0, 1)
+            else:
+                wp.atomic_add(nonfinite_empty, 0, 1)
+        return
+
+    if r > threshold_sq:
+        wp.atomic_add(outliers, 0, 1)
+        if occupied:
+            wp.atomic_add(occupied_outliers, 0, 1)
+
+    if occupied:
+        wp.atomic_max(occupied_residual_max, 0, r)
+
+    # Lowest index attaining the max, so the pick is stable run to run. Stays at the
+    # sentinel when the max is non-finite, since every comparison against NaN is false.
+    if r >= residual_max[1, 0]:
+        wp.atomic_min(worst_node, 0, i)
+
+
+@dataclass
+class RheologySolveResult:
+    """Host-side snapshot of how one rheology solve terminated."""
+
+    iterations: int
+    """Iterations run, or ``-1`` if the solve took a path that does not report them.
+
+    The loop advances in ``solve_granularity`` (5) steps and only tests the residual
+    at the end of each, so this is an upper bound on the true count, quantized to 5.
+    """
+    residual_l2: float
+    """Final scaled L2 residual, comparable against :attr:`tolerance`.
+
+    Built with ``wp.tile_sum``, which propagates NaN, so this goes NaN whenever *any*
+    node's residual is non-finite. That makes a NaN here a faithful alarm rather than a
+    glitch: cross-check :attr:`nonfinite_nodes` to see how much of the field it is.
+    """
+    residual_linf: float
+    """Final Linf residual, comparable against :attr:`tolerance`.
+
+    Built with ``wp.tile_max``, which *silently skips* NaN — so this is a maximum over
+    the finite nodes only and stays reassuringly small no matter how many nodes have
+    gone non-finite. Never read it as evidence the field is healthy; read
+    :attr:`nonfinite_nodes` for that.
+    """
+    max_iterations: int
+    """Iteration ceiling this solve was given."""
+    tolerance: float
+    """Residual tolerance this solve was given."""
+    node_count: int
+    """Strain nodes in this solve, i.e. the population the residual is a max over."""
+    outlier_nodes: int
+    """Nodes whose residual missed :attr:`tolerance`, counting non-finite ones.
+
+    This separates "the whole field is unconverged" from "one degenerate node is
+    dominating the max": with ``outlier_nodes`` in the single digits out of a
+    six-figure ``node_count``, :attr:`residual_linf` describes that one node and not
+    the solution.
+    """
+    nonfinite_nodes: int
+    """Nodes whose residual was NaN or inf — diverged, not merely unconverged."""
+    worst_node: int
+    """Lowest node index attaining :attr:`residual_linf`, or ``node_count`` if the
+    maximum was non-finite (no finite argmax exists)."""
+    empty_nodes: int
+    """Nodes holding no particle volume, i.e. cells with no material in them.
+
+    Zero when the caller supplied no per-node weights.
+    """
+    nonfinite_empty_nodes: int
+    """Non-finite nodes that are also empty.
+
+    Equal to :attr:`nonfinite_nodes` means every NaN sits in a cell with no material,
+    which is bookkeeping noise rather than corrupted soil. Any shortfall is the count of
+    non-finite nodes that *did* hold material, and those matter.
+    """
+    nonfinite_weight_max: float
+    """Largest particle volume carried by any non-finite node — 0.0 when they are all
+    empty. Read next to :attr:`nonfinite_empty_nodes` to size the damage."""
+    occupied_outlier_nodes: int
+    """Nodes holding material whose residual missed :attr:`tolerance`.
+
+    The convergence count that describes the simulated material. :attr:`outlier_nodes`
+    spans the whole grid, most of which is typically empty bounding box, so it answers a
+    different and less useful question.
+    """
+    occupied_residual_linf: float
+    """Linf residual restricted to nodes holding material.
+
+    Unlike :attr:`residual_linf` this is not polluted by empty cells, so it is the figure
+    to compare against :attr:`tolerance` when judging whether the soil converged.
+    """
+
+    @property
+    def occupied_nodes(self) -> int:
+        """Nodes holding material."""
+        return self.node_count - self.empty_nodes
+
+    @property
+    def nonfinite_occupied_nodes(self) -> int:
+        """Non-finite nodes that hold material. The number that decides whether the NaNs matter."""
+        return self.nonfinite_nodes - self.nonfinite_empty_nodes
+
+    @property
+    def outlier_fraction(self) -> float:
+        """Share of nodes missing tolerance, or NaN when nothing was recorded."""
+        return self.outlier_nodes / self.node_count if self.node_count else float("nan")
+
+    @property
+    def recorded(self) -> bool:
+        """False when the solve took a path that does not report termination state."""
+        return self.iterations >= 0
+
+    @property
+    def converged(self) -> bool:
+        """True when the solve stopped on the residual test rather than the ceiling.
+
+        The loop exits when ``iterations > max_iterations``, so an iteration count
+        that stayed at or below the ceiling means the residual test fired.
+        """
+        return self.recorded and self.iterations <= self.max_iterations
+
+
+class RheologySolveStats:
+    """Device-side record of how the last rheology solve terminated.
+
+    Pass an instance as ``stats`` to :func:`solve_rheology` to have each solve record
+    its iteration count and final residual. The values are written on device so the
+    solve itself stays free of host syncs; :meth:`read` fetches them, which does sync.
+
+    Solves driven purely by an iterative linear solver (``"cg"``/``"cr"``/``"gmres"``
+    with no Gauss-Seidel or Jacobi stage) do not report termination state; those leave
+    the stats invalidated, and :attr:`RheologySolveResult.recorded` is False.
+    """
+
+    def __init__(self, device=None):
+        self.iterations = wp.zeros(1, dtype=int, device=device)
+        self.residual = wp.zeros((2, 1), dtype=float, device=device)
+        self.outliers = wp.zeros(1, dtype=int, device=device)
+        self.nonfinite = wp.zeros(1, dtype=int, device=device)
+        self.worst_node = wp.zeros(1, dtype=int, device=device)
+        self.empty_nodes = wp.zeros(1, dtype=int, device=device)
+        self.nonfinite_empty = wp.zeros(1, dtype=int, device=device)
+        self.nonfinite_weight_max = wp.zeros(1, dtype=float, device=device)
+        self.occupied_outliers = wp.zeros(1, dtype=int, device=device)
+        self.occupied_residual_max = wp.zeros(1, dtype=float, device=device)
+        # Optional per-node weight (the solver sets this to the node particle volume) used
+        # to tell empty cells apart from cells holding material. None disables that split.
+        self.node_weights: wp.array | None = None
+        # Host-side context of the last solve, set by solve_rheology.
+        self.max_iterations = 0
+        self.tolerance = 0.0
+        self.l2_tolerance_scale = 1.0
+        self.node_count = 0
+
+    def invalidate(self):
+        """Mark the record as not-yet-written so a skipped solve cannot read as stale data."""
+        self.iterations.fill_(-1)
+        self.residual.fill_(float("nan"))
+        self.outliers.zero_()
+        self.nonfinite.zero_()
+        self.worst_node.zero_()
+        self.empty_nodes.zero_()
+        self.nonfinite_empty.zero_()
+        self.nonfinite_weight_max.zero_()
+        self.occupied_outliers.zero_()
+        self.occupied_residual_max.zero_()
+        self.node_count = 0
+
+    def scan_outliers(self, residual: wp.array, residual_max: wp.array, tolerance: float):
+        """Enqueue the per-node outlier scan for one solve.
+
+        Counters are reset in the same enqueued sequence as the scan, so a replayed
+        graph re-zeroes them rather than accumulating across steps. ``node_count`` is
+        captured on the host at enqueue time; under an outer graph capture that freezes
+        at the captured value, which is consistent with capture already assuming a fixed
+        grid.
+        """
+        n = int(residual.shape[0])
+        self.node_count = n
+        self.outliers.zero_()
+        self.nonfinite.zero_()
+        self.worst_node.fill_(n)  # sentinel: "no finite argmax"
+        self.empty_nodes.zero_()
+        self.nonfinite_empty.zero_()
+        self.nonfinite_weight_max.zero_()
+        self.occupied_outliers.zero_()
+        self.occupied_residual_max.zero_()
+
+        weights = self.node_weights
+        # Only usable when it indexes the same nodes as the residual; a mismatch means the
+        # caller wired up the wrong array, and silently skewing the split would be worse
+        # than losing it.
+        has_weights = weights is not None and int(weights.shape[0]) == n
+        wp.launch(
+            _scan_residual_outliers,
+            dim=n,
+            inputs=[
+                residual,
+                residual_max,
+                float(tolerance) * float(tolerance),
+                weights if has_weights else None,
+                1 if has_weights else 0,
+                self.outliers,
+                self.nonfinite,
+                self.worst_node,
+                self.empty_nodes,
+                self.nonfinite_empty,
+                self.nonfinite_weight_max,
+                self.occupied_outliers,
+                self.occupied_residual_max,
+            ],
+        )
+
+    def record(self, iteration: wp.array, residual: wp.array):
+        """Enqueue a device-side copy of one solve's termination state.
+
+        Both sources stay on device, so this adds no sync to the solve; it is safe to
+        call from inside a CUDA graph capture.
+        """
+        wp.copy(self.iterations, iteration, count=1)
+        wp.copy(self.residual, residual)
+
+    def record_host(self, iterations: int, residual_l2_sq: float, residual_linf_sq: float):
+        """Store a termination state that is already available on the host."""
+        self.iterations.fill_(int(iterations))
+        self.residual.assign([[float(residual_l2_sq)], [float(residual_linf_sq)]])
+
+    def read(self) -> RheologySolveResult:
+        """Copy the record back to the host (one device sync) as scaled residuals."""
+        residual = self.residual.numpy()
+
+        def _norm(squared: float) -> float:
+            # The solve stores squared norms; a NaN marker survives the sqrt unchanged.
+            return math.sqrt(squared) if squared >= 0.0 else float("nan")
+
+        return RheologySolveResult(
+            iterations=int(self.iterations.numpy()[0]),
+            residual_l2=_norm(float(residual[0, 0])) / self.l2_tolerance_scale,
+            residual_linf=_norm(float(residual[1, 0])),
+            max_iterations=self.max_iterations,
+            tolerance=self.tolerance,
+            node_count=self.node_count,
+            outlier_nodes=int(self.outliers.numpy()[0]),
+            nonfinite_nodes=int(self.nonfinite.numpy()[0]),
+            worst_node=int(self.worst_node.numpy()[0]),
+            empty_nodes=int(self.empty_nodes.numpy()[0]),
+            nonfinite_empty_nodes=int(self.nonfinite_empty.numpy()[0]),
+            nonfinite_weight_max=float(self.nonfinite_weight_max.numpy()[0]),
+            occupied_outlier_nodes=int(self.occupied_outliers.numpy()[0]),
+            occupied_residual_linf=_norm(float(self.occupied_residual_max.numpy()[0])),
+        )
+
+
+@wp.kernel
 def update_condition(
     residual_threshold: float,
     l2_scale: float,
@@ -1580,6 +1883,7 @@ def _run_solver_loop(
     use_graph: bool,
     verbose: bool,
     temporary_store: fem.TemporaryStore,
+    stats: RheologySolveStats | None = None,
 ):
     solve_graph = None
     if use_graph:
@@ -1591,11 +1895,18 @@ def _run_solver_loop(
         iteration = iteration_and_condition[:1]
         condition = iteration_and_condition[1:]
 
+        # eval_residual() hands back a view on a fixed device buffer that the loop
+        # rewrites every pass, so holding the view lets us read the final residual
+        # after the loop without paying for another reduction.
+        residual_view = None
+
         def do_iteration_with_condition():
+            nonlocal residual_view
             for _k in range(solve_granularity):
                 contact_solver.solve()
                 rheology_solver.solve()
             residual = rheology_solver.eval_residual()
+            residual_view = residual
             wp.launch(
                 update_condition,
                 dim=1,
@@ -1628,24 +1939,39 @@ def _run_solver_loop(
                     f"{rheology_solver.name} terminated after {iteration_and_condition.numpy()[0]} iterations with residuals {res_l2}, {res_linf}"
                 )
 
+        # Enqueued after the loop (in both the outer-capture and own-graph cases), so it
+        # sees the counter and residual the loop leaves behind on its final pass.
+        if stats is not None and residual_view is not None:
+            stats.record(iteration, residual_view)
+            stats.scan_outliers(rheology_solver.strain_residual, residual_view, tolerance)
+
         iteration_and_condition.release()
     else:
         solve_granularity = rheology_solver.solve_granularity
+        residual_view = None
 
         for batch in range(max_iterations // solve_granularity):
             for _k in range(solve_granularity):
                 contact_solver.solve()
                 rheology_solver.solve()
 
-            residual = rheology_solver.eval_residual().numpy()
+            residual_view = rheology_solver.eval_residual()
+            residual = residual_view.numpy()
             res_l2, res_linf = math.sqrt(residual[0, 0]) / l2_tolerance_scale, math.sqrt(residual[1, 0])
 
             if verbose:
                 print(
                     f"{rheology_solver.name} iteration #{(batch + 1) * solve_granularity} \t res(l2)={res_l2}, res(linf)={res_linf}"
                 )
+            if stats is not None:
+                stats.record_host((batch + 1) * solve_granularity, residual[0, 0], residual[1, 0])
             if res_l2 < tolerance and res_linf < tolerance:
                 break
+
+        # Scanned once on the way out rather than per batch: the counters describe the
+        # solve that was accepted, and the scan is pure overhead on the batches before it.
+        if stats is not None and residual_view is not None:
+            stats.scan_outliers(rheology_solver.strain_residual, residual_view, tolerance)
 
     return solve_graph
 
@@ -1661,6 +1987,7 @@ def solve_rheology(
     temporary_store: fem.TemporaryStore | None = None,
     use_graph: bool = True,
     verbose: bool | None = None,
+    stats: RheologySolveStats | None = None,
 ):
     """Solve coupled plasticity and collider contact to compute grid velocities.
 
@@ -1712,6 +2039,8 @@ def solve_rheology(
         use_graph: If True, uses conditional CUDA graphs for the iteration loop.
         verbose: If True, print residuals/iteration counts. If False, suppress details. If None, print details when
             ``wp.config.log_level`` is configured for debug logging.
+        stats: Optional :class:`RheologySolveStats` to receive this solve's iteration
+            count and final residual. Recorded on device, so it adds no host sync here.
 
     Returns:
         A captured execution graph handle when ``use_graph`` is True and the
@@ -1719,6 +2048,13 @@ def solve_rheology(
     """
 
     verbose = verbose if verbose is not None else wp.config.log_level <= wp.LOG_DEBUG
+
+    if stats is not None:
+        # Invalidate up front so a solve that never reaches the reporting loop leaves an
+        # obviously-empty record rather than the previous solve's numbers.
+        stats.invalidate()
+        stats.max_iterations = max_iterations
+        stats.tolerance = tolerance
 
     subgrid_collisions = collision.collider_mat.nnz > 0
     if subgrid_collisions:
@@ -1730,6 +2066,9 @@ def solve_rheology(
 
     delassus_operator = _DelassusOperator(rheology, momentum, temporary_store)
     tolerance_scale = math.sqrt(1 + delassus_operator.size)
+
+    if stats is not None:
+        stats.l2_tolerance_scale = tolerance_scale
 
     solvers = (solver,) if isinstance(solver, str) else tuple(solver)
     if len(solvers) == 0:
@@ -1784,7 +2123,15 @@ def solve_rheology(
     rheology_solver.apply_initial_guess()
 
     solve_graph = _run_solver_loop(
-        rheology_solver, contact_solver, max_iterations, tolerance, tolerance_scale, use_graph, verbose, temporary_store
+        rheology_solver,
+        contact_solver,
+        max_iterations,
+        tolerance,
+        tolerance_scale,
+        use_graph,
+        verbose,
+        temporary_store,
+        stats=stats,
     )
 
     # release temporary storage

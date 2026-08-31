@@ -26,9 +26,17 @@ from .rasterized_collisions import (
     rasterize_collider,
 )
 from .render_grains import sample_render_grains, update_render_grains
-from .solve_rheology import CollisionData, MomentumData, RheologyData, YieldParamVec, solve_rheology
+from .solve_rheology import (
+    CollisionData,
+    MomentumData,
+    RheologyData,
+    RheologySolveResult,
+    RheologySolveStats,
+    YieldParamVec,
+    solve_rheology,
+)
 
-__all__ = ["SolverImplicitMPM"]
+__all__ = ["RheologySolveResult", "SolverImplicitMPM"]
 
 from .implicit_mpm_solver_kernels import (
     EPSILON,
@@ -982,6 +990,10 @@ class SolverImplicitMPM(SolverBase):
 
         self._use_cuda_graph = self.model.device.is_cuda and wp.is_conditional_graph_supported()
 
+        # Termination state of the most recent rheology solve. Written on device every
+        # step (no sync); read it through :attr:`last_solve_stats`.
+        self._solve_stats = RheologySolveStats(device=self.model.device)
+
         self._timers_use_nvtx = False
 
         # Pre-allocate scratchpad and last step data so that step() can be graph-captured
@@ -1053,6 +1065,23 @@ class SolverImplicitMPM(SolverBase):
     def voxel_size(self) -> float:
         """Grid voxel size used by the solver."""
         return self._mpm_model.voxel_size
+
+    @property
+    def last_solve_stats(self) -> RheologySolveResult:
+        """How the most recent rheology solve terminated.
+
+        Use this to tell a converged step from one that ran out of iterations::
+
+            solver.step(...)
+            stats = solver.last_solve_stats
+            if not stats.converged:
+                print(f"hit the {stats.max_iterations}-iteration ceiling, res={stats.residual_l2}")
+
+        Reading this syncs the device, so call it once per step at most, and not at all
+        in throughput-critical loops. The iteration count is quantized to the solver's
+        granularity of 5 and is an upper bound; see :class:`RheologySolveResult`.
+        """
+        return self._solve_stats.read()
 
     @override
     def step(
@@ -2175,6 +2204,10 @@ class SolverImplicitMPM(SolverBase):
                 has_colliders=self._mpm_model.collider.collider_mesh.shape[0] > 0,
             )
 
+            # Per-node particle volume, indexed like the strain residual, so the stats scan
+            # can tell a NaN in an empty cell from a NaN in one that holds soil.
+            self._solve_stats.node_weights = scratch.strain_node_particle_volume
+
             # Retain graph to avoid immediate CPU sync
             solve_graph = solve_rheology(
                 self.solver,
@@ -2186,6 +2219,7 @@ class SolverImplicitMPM(SolverBase):
                 temporary_store=self.temporary_store,
                 use_graph=self._use_cuda_graph,
                 verbose=self.verbose,
+                stats=self._solve_stats,
             )
 
         self._unapply_strain_eigenbasis(scratch, M_ev)
